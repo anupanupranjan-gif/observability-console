@@ -8,22 +8,23 @@ const STYLES = `
   @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500;600;700&family=IBM+Plex+Sans:wght@300;400;500;600&display=swap');
 
   :root {
-    --bg: #0a0e13;
-    --bg2: #0f1520;
-    --bg3: #141c2a;
-    --border: #1e2d40;
-    --border2: #2a3f58;
-    --text: #c8d8e8;
-    --text2: #6a8aaa;
-    --text3: #3a5570;
-    --amber: #ffb347;
-    --amber2: #ff8c00;
-    --green: #39ff8f;
-    --green2: #00c45a;
-    --red: #ff4455;
-    --red2: #cc2233;
-    --blue: #4499ff;
-    --cyan: #00d4ff;
+    /* Light theme: white background, dark text, accents darkened for contrast on white. */
+    --bg: #ffffff;
+    --bg2: #f6f8fa;
+    --bg3: #eef2f6;
+    --border: #d0d7de;
+    --border2: #b6c2cf;
+    --text: #0f172a;
+    --text2: #1f2937;
+    --text3: #374151;
+    --amber: #92400e;
+    --amber2: #b45309;
+    --green: #047857;
+    --green2: #059669;
+    --red: #b91c1c;
+    --red2: #dc2626;
+    --blue: #1d4ed8;
+    --cyan: #0e7490;
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -44,8 +45,8 @@ const STYLES = `
       0deg,
       transparent,
       transparent 2px,
-      rgba(0,0,0,0.03) 2px,
-      rgba(0,0,0,0.03) 4px
+      transparent 2px,
+      transparent 4px
     );
     pointer-events: none;
     z-index: 9999;
