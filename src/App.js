@@ -1,8 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 
 const MCP_BASE = process.env.REACT_APP_MCP_BASE || "http://localhost:3001";
-const OLLAMA_BASE = process.env.REACT_APP_OLLAMA_BASE || "http://localhost:11434";
-const OLLAMA_MODEL = "gemma3:1b";
+const AGENT_BASE = process.env.REACT_APP_AGENT_BASE || "http://localhost:3002";
 const REFRESH_INTERVAL = 30000;
 
 const STYLES = `
@@ -241,90 +240,50 @@ function ThroughputSparkline({ points }) {
 function ChatPanel({ summary, trendPoints }) {
   const [messages, setMessages] = useState([{
     role: "assistant",
-    content: "System online. I have real-time access to SearchX metrics. Ask me anything about the current state of the platform.",
+    content: "Ops Agent online. I investigate with read-only tools (health, metrics, logs) and cite my evidence. I never change anything — I suggest, you act.",
   }]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
-  const messagesEndRef = useState(null)[0];
+  const [token, setToken] = useState(() => sessionStorage.getItem("opsToken") || "");
+  const [showToken, setShowToken] = useState(false);
+  const [agentInfo, setAgentInfo] = useState(null);
+  useEffect(() => { sessionStorage.setItem("opsToken", token); }, [token]);
+  useEffect(() => { fetch(`${AGENT_BASE}/agent/info`).then(r => r.json()).then(setAgentInfo).catch(() => setAgentInfo(null)); }, []);
 
-  const buildSystemPrompt = () => {
-    if (!summary) return "You are an observability assistant. No metrics data is available yet.";
-    return `You are an AI observability assistant for SearchX, an e-commerce search platform.
-You have access to real-time metrics pulled from Prometheus. Here is the current system state:
-
-TIMESTAMP: ${summary.timestamp}
-OVERALL STATUS: ${summary.overall_status?.toUpperCase()}
-
-SEARCH TRAFFIC:
-- Request rate: ${summary.search_rate?.value ?? "N/A"} requests/minute
-- ${summary.search_rate?.description}
-
-LATENCY:
-- Average: ${summary.latency?.avg_ms ?? "N/A"}ms
-- Max: ${summary.latency?.max_ms ?? "N/A"}ms
-- Status: ${summary.latency?.status}
-
-ERROR RATE:
-- ${summary.error_rate?.value ?? "N/A"}% errors
-- Status: ${summary.error_rate?.status}
-
-POD HEALTH:
-- ${summary.pod_health?.description}
-- Pods: ${summary.pod_health?.pods?.map(p => `${p.pod} (${p.status})`).join(", ")}
-
-THROUGHPUT TREND (last 30 min): ${trendPoints?.length > 0 
-  ? `${trendPoints.length} data points, peak ${Math.max(...trendPoints.map(p => p.rpm)).toFixed(1)} rpm`
-  : "No trend data available"}
-
-Answer questions about this system concisely and technically. If asked about things outside these metrics, say so. Keep responses under 3 sentences unless asked for detail.`;
-  };
-
+  // NR-222: the console no longer calls a model. It sends the question to the
+  // read-only Ops Agent, which investigates with MCP tools and returns a report
+  // plus every step it took.
   const sendMessage = async (text) => {
     if (!text?.trim() || loading) return;
-    const userMsg = { role: "user", content: text };
-    const newMessages = [...messages, userMsg];
-    setMessages(newMessages);
+    setMessages(prev => [...prev, { role: "user", content: text }]);
     setInput("");
     setLoading(true);
-
     try {
-      const history = newMessages
-        .map(m => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`)
-        .join("\n");
-      const prompt = `${buildSystemPrompt()}\n\nConversation:\n${history}\nAssistant:`;
-
-      const res = await fetch(`${OLLAMA_BASE}/api/generate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: OLLAMA_MODEL,
-          prompt,
-          stream: false,
-          options: { temperature: 0.3, num_predict: 300 },
-        }),
-      });
-
-      if (!res.ok) throw new Error(`Ollama error: ${res.status}`);
-      const data = await res.json();
+      const headers = { "Content-Type": "application/json" };
+      if (token.trim()) headers["X-Ops-Token"] = token.trim();
+      const res = await fetch(`${AGENT_BASE}/agent/ask`, { method: "POST", headers, body: JSON.stringify({ question: text }) });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 || res.status === 403) {
+        setShowToken(true);
+        throw new Error(`${data.error || "not authorized"} — paste a NexaRank SUPER_ADMIN access token above`);
+      }
+      if (!res.ok) throw new Error(data.error || `agent error ${res.status}`);
       setMessages(prev => [...prev, {
-        role: "assistant",
-        content: data.response?.trim() || "No response generated.",
+        role: "assistant", content: data.text, steps: data.steps || [],
+        meta: `${data.provider}/${data.model} · ${(data.ms / 1000).toFixed(1)}s · ${data.evidence?.length ?? 0} tool calls · stopped by ${data.stoppedBy}`,
       }]);
     } catch (e) {
-      setMessages(prev => [...prev, {
-        role: "assistant",
-        content: `⚠ ${e.message.includes("fetch") ? "Cannot reach Ollama at " + OLLAMA_BASE : e.message}`,
-      }]);
+      setMessages(prev => [...prev, { role: "assistant", content: `⚠ ${e.message}` }]);
     } finally {
       setLoading(false);
     }
   };
 
   const SUGGESTED = [
-    "Is the system healthy?",
-    "What's the current latency?",
-    "How much traffic are we getting?",
-    "Are all pods running?",
+    "Is search healthy right now?",
+    "Why are there errors in search-api?",
+    "Search looks wrong. What is broken?",
+    "Is nexarank-api healthy?",
   ];
 
   return (
@@ -342,8 +301,14 @@ Answer questions about this system concisely and technically. If asked about thi
             ◈ AI Console
           </div>
           <div style={{ fontSize: 10, color: "var(--text3)", marginTop: 2 }}>
-            {OLLAMA_MODEL} · local · prometheus context
+            {agentInfo ? `${agentInfo.model} · read-only agent · MCP tools` : "agent unreachable"}
+            {" · "}<span style={{ cursor: "pointer", textDecoration: "underline" }} onClick={() => setShowToken(s => !s)}>token</span>
           </div>
+          {showToken && (
+            <input value={token} onChange={e => setToken(e.target.value)} placeholder="NexaRank SUPER_ADMIN access token"
+              type="password" style={{ marginTop: 6, width: 260, background: "var(--bg3)", border: "1px solid var(--border2)",
+              borderRadius: 3, padding: "4px 8px", color: "var(--text)", fontSize: 10, fontFamily: "'IBM Plex Mono', monospace" }} />
+          )}
         </div>
         <div style={{
           fontSize: 10, color: summary?.overall_status === "healthy" ? "var(--green)" : "var(--amber)",
@@ -381,7 +346,17 @@ Answer questions about this system concisely and technically. If asked about thi
               fontSize: 12, lineHeight: 1.7, color: "var(--text)",
               fontFamily: "'IBM Plex Mono', monospace",
             }}>
-              {msg.content}
+              <div style={{ whiteSpace: "pre-wrap" }}>{msg.content}</div>
+              {msg.steps?.length > 0 && (
+                <details style={{ marginTop: 8, fontSize: 10, color: "var(--text2)" }}>
+                  <summary style={{ cursor: "pointer" }}>{msg.steps.length} steps · {msg.meta}</summary>
+                  {msg.steps.map(s => (
+                    <div key={s.n} style={{ marginTop: 4, color: s.status === "error" || s.kind === "tool_rejected" || s.kind === "limit" ? "var(--amber)" : "var(--text2)" }}>
+                      {s.n}. {s.summary}{s.args ? ` ${JSON.stringify(s.args)}` : ""}{s.ms != null ? ` · ${s.ms}ms` : ""}{s.resultChars != null ? ` · ${s.resultChars} chars` : ""}
+                    </div>
+                  ))}
+                </details>
+              )}
             </div>
           </div>
         ))}
@@ -566,7 +541,7 @@ export default function App() {
         }}>
           <span>SearchX · search-api · Kind/k8s</span>
           <div style={{ flex: 1, height: 1, background: "var(--border)" }} />
-          <span>Prometheus · {OLLAMA_MODEL}</span>
+          <span>Prometheus · Ops Agent (MCP)</span>
         </div>
 
         <div style={{ display: "grid", gridTemplateColumns: "1fr 380px", gap: 24, alignItems: "start" }}>
