@@ -2,6 +2,9 @@ import { useState, useEffect, useCallback, useRef } from "react";
 
 const MCP_BASE = process.env.REACT_APP_MCP_BASE || "http://localhost:3001";
 const AGENT_BASE = process.env.REACT_APP_AGENT_BASE || "http://localhost:3002";
+// NexaRank login is used once to prove the user holds SUPER_ADMIN; after that the
+// agent's own 8-hour session cookie is used for everything (works during a NexaRank outage).
+const NEXARANK_BASE = process.env.REACT_APP_NEXARANK_BASE || "/nexarank";
 const REFRESH_INTERVAL = 30000;
 // Which product's API the metric cards describe. The Ops Agent chat always covers both.
 const PRODUCTS = [
@@ -243,17 +246,15 @@ function ThroughputSparkline({ points }) {
   );
 }
 
-function ChatPanel({ summary, trendPoints, product }) {
+function ChatPanel({ summary, trendPoints, product, onLoggedOut }) {
   const [messages, setMessages] = useState([{
     role: "assistant",
     content: "Ops Agent online. I investigate with read-only tools (health, metrics, logs) and cite my evidence. I never change anything — I suggest, you act.",
   }]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
-  const [token, setToken] = useState(() => sessionStorage.getItem("opsToken") || "");
-  const [showToken, setShowToken] = useState(false);
   const [agentInfo, setAgentInfo] = useState(null);
-  useEffect(() => { sessionStorage.setItem("opsToken", token); }, [token]);
+  useEffect(() => { sessionStorage.removeItem("opsToken"); }, []); // token field removed; clear any old copy
   useEffect(() => { fetch(`${AGENT_BASE}/agent/info`).then(r => r.json()).then(setAgentInfo).catch(() => setAgentInfo(null)); }, []);
 
   // NR-222: the console no longer calls a model. It sends the question to the
@@ -265,14 +266,12 @@ function ChatPanel({ summary, trendPoints, product }) {
     setInput("");
     setLoading(true);
     try {
-      const headers = { "Content-Type": "application/json" };
-      if (token.trim()) headers["X-Ops-Token"] = token.trim();
-      const res = await fetch(`${AGENT_BASE}/agent/ask`, { method: "POST", headers, body: JSON.stringify({ question: text }) });
+      const res = await fetch(`${AGENT_BASE}/agent/ask`, {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question: text }),
+      });
       const data = await res.json().catch(() => ({}));
-      if (res.status === 401 || res.status === 403) {
-        setShowToken(true);
-        throw new Error(`${data.error || "not authorized"} — paste a NexaRank SUPER_ADMIN access token above`);
-      }
+      if (res.status === 401) { onLoggedOut(); throw new Error("your session has ended — please log in again"); }
       if (!res.ok) throw new Error(data.error || `agent error ${res.status}`);
       setMessages(prev => [...prev, {
         role: "assistant", content: data.text, steps: data.steps || [],
@@ -313,13 +312,7 @@ function ChatPanel({ summary, trendPoints, product }) {
           </div>
           <div style={{ fontSize: 10, color: "var(--text3)", marginTop: 2 }}>
             {agentInfo ? `${agentInfo.model} · read-only agent · MCP tools` : "agent unreachable"}
-            {" · "}<span style={{ cursor: "pointer", textDecoration: "underline" }} onClick={() => setShowToken(s => !s)}>token</span>
           </div>
-          {showToken && (
-            <input value={token} onChange={e => setToken(e.target.value)} placeholder="NexaRank SUPER_ADMIN access token"
-              type="password" style={{ marginTop: 6, width: 260, background: "var(--bg3)", border: "1px solid var(--border2)",
-              borderRadius: 3, padding: "4px 8px", color: "var(--text)", fontSize: 10, fontFamily: "'IBM Plex Mono', monospace" }} />
-          )}
         </div>
         <div style={{
           fontSize: 10, color: summary?.overall_status === "healthy" ? "var(--green)" : "var(--amber)",
@@ -441,7 +434,114 @@ function ChatPanel({ summary, trendPoints, product }) {
   );
 }
 
+function LoginScreen({ onLoggedIn }) {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    if (busy || !username || !password) return;
+    setBusy(true);
+    setError(null);
+    try {
+      // 1. Log in to NexaRank directly. The password never reaches the Ops Agent.
+      let res;
+      try {
+        res = await fetch(`${NEXARANK_BASE}/api/v1/auth/login`, {
+          method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }),
+        });
+      } catch {
+        throw new Error("NexaRank is unreachable. New logins need NexaRank; an existing session keeps working.");
+      }
+      const data = await res.json().catch(() => ({}));
+      if (res.status >= 500 || (!res.ok && !data.error)) throw new Error("NexaRank is unavailable. New logins need NexaRank; an existing session keeps working.");
+      if (!res.ok || !data.token) throw new Error(data.error || "login failed");
+      // 2. The console only needs NexaRank's short-lived access token once, so
+      //    revoke the 7-day NexaRank refresh session the login just created.
+      fetch(`${NEXARANK_BASE}/api/v1/auth/logout`, { method: "POST", credentials: "same-origin" }).catch(() => undefined);
+      // 3. Exchange it for the agent's own 8-hour session cookie.
+      const s = await fetch(`${AGENT_BASE}/auth/session`, {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: data.token }),
+      });
+      const sd = await s.json().catch(() => ({}));
+      if (!s.ok) throw new Error(sd.error || `could not start a session (${s.status})`);
+      onLoggedIn({ user: sd.user, expiresAt: sd.expiresAt });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPassword("");
+      setBusy(false);
+    }
+  };
+
+  const field = {
+    width: "100%", background: "var(--bg)", border: "1px solid var(--border2)", borderRadius: 3,
+    padding: "9px 12px", color: "var(--text)", fontSize: 13, fontFamily: "'IBM Plex Mono', monospace", marginTop: 4,
+  };
+  return (
+    <>
+      <style>{STYLES}</style>
+      <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--bg)" }}>
+        <form onSubmit={submit} style={{
+          width: 360, background: "var(--bg2)", border: "1px solid var(--border)", borderTop: "2px solid var(--amber2)",
+          borderRadius: 4, padding: "28px 28px 24px",
+        }}>
+          <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text)" }}>Platform Ops</div>
+          <div style={{ fontSize: 10, color: "var(--text3)", letterSpacing: 1.5, textTransform: "uppercase", marginTop: 4, marginBottom: 22 }}>
+            SearchX + NexaRank · sign in
+          </div>
+          <label style={{ fontSize: 11, color: "var(--text2)" }}>NexaRank username
+            <input name="username" autoComplete="username" value={username} onChange={e => setUsername(e.target.value)} style={field} autoFocus />
+          </label>
+          <div style={{ height: 14 }} />
+          <label style={{ fontSize: 11, color: "var(--text2)" }}>Password
+            <input name="password" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} style={field} />
+          </label>
+          {error && <div style={{ marginTop: 14, fontSize: 11, color: "var(--red)", lineHeight: 1.5 }}>⚠ {error}</div>}
+          <button type="submit" disabled={busy || !username || !password} style={{
+            marginTop: 20, width: "100%", padding: "10px 0", border: "none", borderRadius: 3,
+            background: busy || !username || !password ? "var(--bg3)" : "var(--amber2)",
+            color: busy || !username || !password ? "var(--text3)" : "var(--bg)",
+            fontSize: 12, fontWeight: 700, cursor: busy ? "wait" : "pointer", fontFamily: "'IBM Plex Mono', monospace",
+          }}>{busy ? "Signing in…" : "Sign in"}</button>
+          <div style={{ marginTop: 16, fontSize: 10, color: "var(--text3)", lineHeight: 1.6 }}>
+            Requires a NexaRank account with the SUPER_ADMIN role. You stay signed in for 8 hours,
+            and the console keeps working if NexaRank goes down.
+          </div>
+        </form>
+      </div>
+    </>
+  );
+}
+
 export default function App() {
+  // undefined = still checking, null = logged out, { user, expiresAt } = logged in
+  const [session, setSession] = useState(undefined);
+  useEffect(() => {
+    fetch(`${AGENT_BASE}/auth/me`, { credentials: "same-origin" })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => setSession(d ? { user: d.user, expiresAt: d.expiresAt } : null))
+      .catch(() => setSession(null));
+  }, []);
+  // End the session in the UI when it expires.
+  useEffect(() => {
+    if (!session?.expiresAt) return;
+    const ms = Date.parse(session.expiresAt) - Date.now();
+    const t = setTimeout(() => setSession(null), Math.max(0, ms));
+    return () => clearTimeout(t);
+  }, [session]);
+
+  const loggedOut = useCallback(() => setSession(null), []);
+  if (session === undefined) return <style>{STYLES}</style>;
+  if (session === null) return <LoginScreen onLoggedIn={setSession} />;
+  return <Console session={session} onLoggedOut={loggedOut} />;
+}
+
+function Console({ session, onLoggedOut }) {
   const [summary, setSummary] = useState(null);
   const [trend, setTrend] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -464,9 +564,14 @@ export default function App() {
   const fetchMetrics = useCallback(async () => {
     const requestId = ++latestRequest.current;
     try {
+      const get = async (path) => {
+        const r = await fetch(`${MCP_BASE}${path}`, { credentials: "same-origin" });
+        if (r.status === 401) { onLoggedOut(); throw new Error("session ended"); }
+        return r.json();
+      };
       const [summaryRes, trendRes] = await Promise.all([
-        fetch(`${MCP_BASE}/tools/summary?product=${product}`).then(r => r.json()),
-        fetch(`${MCP_BASE}/tools/throughput_trend?product=${product}`).then(r => r.json()),
+        get(`/tools/summary?product=${product}`),
+        get(`/tools/throughput_trend?product=${product}`),
       ]);
       // Ignore a slow response for the product we just switched away from.
       if (requestId !== latestRequest.current) return;
@@ -479,7 +584,7 @@ export default function App() {
     } finally {
       if (requestId === latestRequest.current) setLoading(false);
     }
-  }, [product]);
+  }, [product, onLoggedOut]);
 
   useEffect(() => {
     fetchMetrics();
@@ -551,6 +656,19 @@ export default function App() {
               Updated {lastUpdated.toLocaleTimeString()} · auto-refresh 30s
             </div>
           )}
+          <div style={{ fontSize: 10, color: "var(--text2)" }} title="Ops session (independent of NexaRank once started)">
+            {session.user}{session.expiresAt ? ` · session until ${new Date(session.expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
+          </div>
+          <button
+            onClick={async () => {
+              await fetch(`${AGENT_BASE}/auth/logout`, { method: "POST", credentials: "same-origin" }).catch(() => undefined);
+              onLoggedOut();
+            }}
+            style={{
+              background: "var(--bg)", border: "1px solid var(--border2)", borderRadius: 3, padding: "5px 12px",
+              cursor: "pointer", color: "var(--text2)", fontSize: 11, fontFamily: "'IBM Plex Mono', monospace",
+            }}
+          >Log out</button>
           <button
             onClick={fetchMetrics}
             style={{
@@ -675,7 +793,7 @@ export default function App() {
 
           {/* Right: chat */}
           <div style={{ height: "calc(100vh - 140px)", position: "sticky", top: 76 }}>
-            <ChatPanel summary={summary} trendPoints={trend} product={product} />
+            <ChatPanel summary={summary} trendPoints={trend} product={product} onLoggedOut={onLoggedOut} />
           </div>
         </div>
       </div>
