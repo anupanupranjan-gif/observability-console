@@ -1,8 +1,13 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 
 const MCP_BASE = process.env.REACT_APP_MCP_BASE || "http://localhost:3001";
 const AGENT_BASE = process.env.REACT_APP_AGENT_BASE || "http://localhost:3002";
 const REFRESH_INTERVAL = 30000;
+// Which product's API the metric cards describe. The Ops Agent chat always covers both.
+const PRODUCTS = [
+  { id: "searchx", name: "SearchX", job: "search-api" },
+  { id: "nexarank", name: "NexaRank", job: "nexarank-api" },
+];
 
 const STYLES = `
   @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500;600;700&family=IBM+Plex+Sans:wght@300;400;500;600&display=swap');
@@ -238,7 +243,7 @@ function ThroughputSparkline({ points }) {
   );
 }
 
-function ChatPanel({ summary, trendPoints }) {
+function ChatPanel({ summary, trendPoints, product }) {
   const [messages, setMessages] = useState([{
     role: "assistant",
     content: "Ops Agent online. I investigate with read-only tools (health, metrics, logs) and cite my evidence. I never change anything — I suggest, you act.",
@@ -280,7 +285,12 @@ function ChatPanel({ summary, trendPoints }) {
     }
   };
 
-  const SUGGESTED = [
+  const SUGGESTED = product === "nexarank" ? [
+    "Is nexarank-api healthy?",
+    "Why are there errors in nexarank-api?",
+    "Is enrich slow right now?",
+    "Search looks wrong. What is broken?",
+  ] : [
     "Is search healthy right now?",
     "Why are there errors in search-api?",
     "Search looks wrong. What is broken?",
@@ -437,13 +447,29 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState(null);
   const [error, setError] = useState(null);
+  const [product, setProduct] = useState(() =>
+    PRODUCTS.some(p => p.id === localStorage.getItem("opsProduct")) ? localStorage.getItem("opsProduct") : "searchx");
+  const productInfo = PRODUCTS.find(p => p.id === product) || PRODUCTS[0];
+  const latestRequest = useRef(0);
+
+  const switchProduct = (id) => {
+    if (id === product) return;
+    localStorage.setItem("opsProduct", id);
+    setSummary(null);
+    setTrend([]);
+    setLoading(true);
+    setProduct(id);
+  };
 
   const fetchMetrics = useCallback(async () => {
+    const requestId = ++latestRequest.current;
     try {
       const [summaryRes, trendRes] = await Promise.all([
-        fetch(`${MCP_BASE}/tools/summary`).then(r => r.json()),
-        fetch(`${MCP_BASE}/tools/throughput_trend`).then(r => r.json()),
+        fetch(`${MCP_BASE}/tools/summary?product=${product}`).then(r => r.json()),
+        fetch(`${MCP_BASE}/tools/throughput_trend?product=${product}`).then(r => r.json()),
       ]);
+      // Ignore a slow response for the product we just switched away from.
+      if (requestId !== latestRequest.current) return;
       setSummary(summaryRes);
       setTrend(trendRes.points || []);
       setLastUpdated(new Date());
@@ -451,9 +477,9 @@ export default function App() {
     } catch (e) {
       setError("Cannot reach prometheus-mcp server");
     } finally {
-      setLoading(false);
+      if (requestId === latestRequest.current) setLoading(false);
     }
-  }, []);
+  }, [product]);
 
   useEffect(() => {
     fetchMetrics();
@@ -487,17 +513,31 @@ export default function App() {
             }}>∆</div>
             <div>
               <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text)", letterSpacing: 0.5 }}>
-                SearchX Observability
+                Platform Ops
               </div>
               <div style={{ fontSize: 9, color: "var(--text3)", letterSpacing: 1.5, textTransform: "uppercase" }}>
-                AI Operations Console
+                AI Operations Console · SearchX + NexaRank
               </div>
             </div>
           </div>
 
           <div style={{ width: 1, height: 28, background: "var(--border)" }} />
 
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {/* Product switch */}
+          <div role="tablist" aria-label="Product" style={{ display: "flex", border: "1px solid var(--border2)", borderRadius: 4, overflow: "hidden" }}>
+            {PRODUCTS.map(p => (
+              <button key={p.id} role="tab" aria-selected={p.id === product} onClick={() => switchProduct(p.id)} style={{
+                background: p.id === product ? "var(--amber2)" : "var(--bg)",
+                color: p.id === product ? "var(--bg)" : "var(--text2)",
+                border: "none", padding: "6px 14px", cursor: "pointer", fontSize: 11, fontWeight: 600,
+                fontFamily: "'IBM Plex Mono', monospace", letterSpacing: 0.5,
+              }}>{p.name}</button>
+            ))}
+          </div>
+
+          <div style={{ width: 1, height: 28, background: "var(--border)" }} />
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }} title={`${productInfo.name} overall status`}>
             <StatusDot status={overallStatus} />
             <span style={{ fontSize: 11, color: statusColor, fontWeight: 600, letterSpacing: 1, textTransform: "uppercase" }}>
               {overallStatus}
@@ -540,7 +580,7 @@ export default function App() {
           textTransform: "uppercase", marginBottom: 20,
           display: "flex", alignItems: "center", gap: 12,
         }}>
-          <span>SearchX · search-api · Kind/k8s</span>
+          <span>{productInfo.name} · {productInfo.job} · Kind/k8s</span>
           <div style={{ flex: 1, height: 1, background: "var(--border)" }} />
           <span>Prometheus · Ops Agent (MCP)</span>
         </div>
@@ -563,7 +603,7 @@ export default function App() {
               <>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 16 }}>
                   <MetricCard
-                    title="Search Rate"
+                    title={summary?.search_rate?.label || "Request Rate"}
                     value={summary?.search_rate?.value}
                     unit="req/min"
                     status={summary?.search_rate?.value > 0 ? "healthy" : "unknown"}
@@ -571,7 +611,7 @@ export default function App() {
                     delay={0}
                   />
                   <MetricCard
-                    title="Avg Latency"
+                    title={summary?.latency?.label ? `Avg ${summary.latency.label}` : "Avg Latency"}
                     value={summary?.latency?.avg_ms}
                     unit="ms"
                     status={summary?.latency?.status}
@@ -620,7 +660,7 @@ export default function App() {
                   {[
                     { label: "pods up", value: `${summary?.pod_health?.up}/${summary?.pod_health?.total}` },
                     { label: "max latency", value: summary?.latency?.max_ms ? `${summary.latency.max_ms}ms` : "N/A" },
-                    { label: "errors/min", value: summary?.error_rate?.value !== undefined ? `${((summary.error_rate.value / 100) * (summary.search_rate?.value || 0)).toFixed(2)}` : "N/A" },
+                    { label: "service", value: productInfo.job },
                     { label: "trend pts", value: trend.length },
                   ].map(item => (
                     <div key={item.label} style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
@@ -635,7 +675,7 @@ export default function App() {
 
           {/* Right: chat */}
           <div style={{ height: "calc(100vh - 140px)", position: "sticky", top: 76 }}>
-            <ChatPanel summary={summary} trendPoints={trend} />
+            <ChatPanel summary={summary} trendPoints={trend} product={product} />
           </div>
         </div>
       </div>
