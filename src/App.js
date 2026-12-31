@@ -1,30 +1,38 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 
 const MCP_BASE = process.env.REACT_APP_MCP_BASE || "http://localhost:3001";
-const OLLAMA_BASE = process.env.REACT_APP_OLLAMA_BASE || "http://localhost:11434";
-const OLLAMA_MODEL = "gemma3:1b";
+const AGENT_BASE = process.env.REACT_APP_AGENT_BASE || "http://localhost:3002";
+// NexaRank login is used once to prove the user holds SUPER_ADMIN; after that the
+// agent's own 8-hour session cookie is used for everything (works during a NexaRank outage).
+const NEXARANK_BASE = process.env.REACT_APP_NEXARANK_BASE || "/nexarank";
 const REFRESH_INTERVAL = 30000;
+// Which product's API the metric cards describe. The Ops Agent chat always covers both.
+const PRODUCTS = [
+  { id: "searchx", name: "SearchX", job: "search-api" },
+  { id: "nexarank", name: "NexaRank", job: "nexarank-api" },
+];
 
 const STYLES = `
   @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500;600;700&family=IBM+Plex+Sans:wght@300;400;500;600&display=swap');
 
   :root {
-    --bg: #0a0e13;
-    --bg2: #0f1520;
-    --bg3: #141c2a;
-    --border: #1e2d40;
-    --border2: #2a3f58;
-    --text: #c8d8e8;
-    --text2: #6a8aaa;
-    --text3: #3a5570;
-    --amber: #ffb347;
-    --amber2: #ff8c00;
-    --green: #39ff8f;
-    --green2: #00c45a;
-    --red: #ff4455;
-    --red2: #cc2233;
-    --blue: #4499ff;
-    --cyan: #00d4ff;
+    /* Light theme: white background, dark text, accents darkened for contrast on white. */
+    --bg: #ffffff;
+    --bg2: #f6f8fa;
+    --bg3: #eef2f6;
+    --border: #d0d7de;
+    --border2: #b6c2cf;
+    --text: #0f172a;
+    --text2: #1f2937;
+    --text3: #374151;
+    --amber: #92400e;
+    --amber2: #b45309;
+    --green: #047857;
+    --green2: #059669;
+    --red: #b91c1c;
+    --red2: #dc2626;
+    --blue: #1d4ed8;
+    --cyan: #0e7490;
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -45,8 +53,8 @@ const STYLES = `
       0deg,
       transparent,
       transparent 2px,
-      rgba(0,0,0,0.03) 2px,
-      rgba(0,0,0,0.03) 4px
+      transparent 2px,
+      transparent 4px
     );
     pointer-events: none;
     z-index: 9999;
@@ -238,93 +246,54 @@ function ThroughputSparkline({ points }) {
   );
 }
 
-function ChatPanel({ summary, trendPoints }) {
+function ChatPanel({ summary, trendPoints, product, onLoggedOut }) {
   const [messages, setMessages] = useState([{
     role: "assistant",
-    content: "System online. I have real-time access to SearchX metrics. Ask me anything about the current state of the platform.",
+    content: "Ops Agent online. I investigate with read-only tools (health, metrics, logs) and cite my evidence. I never change anything — I suggest, you act.",
   }]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
-  const messagesEndRef = useState(null)[0];
+  const [agentInfo, setAgentInfo] = useState(null);
+  useEffect(() => { sessionStorage.removeItem("opsToken"); }, []); // token field removed; clear any old copy
+  useEffect(() => { fetch(`${AGENT_BASE}/agent/info`).then(r => r.json()).then(setAgentInfo).catch(() => setAgentInfo(null)); }, []);
 
-  const buildSystemPrompt = () => {
-    if (!summary) return "You are an observability assistant. No metrics data is available yet.";
-    return `You are an AI observability assistant for SearchX, an e-commerce search platform.
-You have access to real-time metrics pulled from Prometheus. Here is the current system state:
-
-TIMESTAMP: ${summary.timestamp}
-OVERALL STATUS: ${summary.overall_status?.toUpperCase()}
-
-SEARCH TRAFFIC:
-- Request rate: ${summary.search_rate?.value ?? "N/A"} requests/minute
-- ${summary.search_rate?.description}
-
-LATENCY:
-- Average: ${summary.latency?.avg_ms ?? "N/A"}ms
-- Max: ${summary.latency?.max_ms ?? "N/A"}ms
-- Status: ${summary.latency?.status}
-
-ERROR RATE:
-- ${summary.error_rate?.value ?? "N/A"}% errors
-- Status: ${summary.error_rate?.status}
-
-POD HEALTH:
-- ${summary.pod_health?.description}
-- Pods: ${summary.pod_health?.pods?.map(p => `${p.pod} (${p.status})`).join(", ")}
-
-THROUGHPUT TREND (last 30 min): ${trendPoints?.length > 0 
-  ? `${trendPoints.length} data points, peak ${Math.max(...trendPoints.map(p => p.rpm)).toFixed(1)} rpm`
-  : "No trend data available"}
-
-Answer questions about this system concisely and technically. If asked about things outside these metrics, say so. Keep responses under 3 sentences unless asked for detail.`;
-  };
-
+  // NR-222: the console no longer calls a model. It sends the question to the
+  // read-only Ops Agent, which investigates with MCP tools and returns a report
+  // plus every step it took.
   const sendMessage = async (text) => {
     if (!text?.trim() || loading) return;
-    const userMsg = { role: "user", content: text };
-    const newMessages = [...messages, userMsg];
-    setMessages(newMessages);
+    setMessages(prev => [...prev, { role: "user", content: text }]);
     setInput("");
     setLoading(true);
-
     try {
-      const history = newMessages
-        .map(m => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`)
-        .join("\n");
-      const prompt = `${buildSystemPrompt()}\n\nConversation:\n${history}\nAssistant:`;
-
-      const res = await fetch(`${OLLAMA_BASE}/api/generate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: OLLAMA_MODEL,
-          prompt,
-          stream: false,
-          options: { temperature: 0.3, num_predict: 300 },
-        }),
+      const res = await fetch(`${AGENT_BASE}/agent/ask`, {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question: text }),
       });
-
-      if (!res.ok) throw new Error(`Ollama error: ${res.status}`);
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) { onLoggedOut(); throw new Error("your session has ended — please log in again"); }
+      if (!res.ok) throw new Error(data.error || `agent error ${res.status}`);
       setMessages(prev => [...prev, {
-        role: "assistant",
-        content: data.response?.trim() || "No response generated.",
+        role: "assistant", content: data.text, steps: data.steps || [],
+        meta: `${data.provider}/${data.model} · ${(data.ms / 1000).toFixed(1)}s · ${data.evidence?.length ?? 0} tool calls · stopped by ${data.stoppedBy}`,
       }]);
     } catch (e) {
-      setMessages(prev => [...prev, {
-        role: "assistant",
-        content: `⚠ ${e.message.includes("fetch") ? "Cannot reach Ollama at " + OLLAMA_BASE : e.message}`,
-      }]);
+      setMessages(prev => [...prev, { role: "assistant", content: `⚠ ${e.message}` }]);
     } finally {
       setLoading(false);
     }
   };
 
-  const SUGGESTED = [
-    "Is the system healthy?",
-    "What's the current latency?",
-    "How much traffic are we getting?",
-    "Are all pods running?",
+  const SUGGESTED = product === "nexarank" ? [
+    "Is nexarank-api healthy?",
+    "Why are there errors in nexarank-api?",
+    "Is enrich slow right now?",
+    "Search looks wrong. What is broken?",
+  ] : [
+    "Is search healthy right now?",
+    "Why are there errors in search-api?",
+    "Search looks wrong. What is broken?",
+    "Is nexarank-api healthy?",
   ];
 
   return (
@@ -342,7 +311,7 @@ Answer questions about this system concisely and technically. If asked about thi
             ◈ AI Console
           </div>
           <div style={{ fontSize: 10, color: "var(--text3)", marginTop: 2 }}>
-            {OLLAMA_MODEL} · local · prometheus context
+            {agentInfo ? `${agentInfo.model} · read-only agent · MCP tools` : "agent unreachable"}
           </div>
         </div>
         <div style={{
@@ -381,7 +350,17 @@ Answer questions about this system concisely and technically. If asked about thi
               fontSize: 12, lineHeight: 1.7, color: "var(--text)",
               fontFamily: "'IBM Plex Mono', monospace",
             }}>
-              {msg.content}
+              <div style={{ whiteSpace: "pre-wrap" }}>{msg.content}</div>
+              {msg.steps?.length > 0 && (
+                <details style={{ marginTop: 8, fontSize: 10, color: "var(--text2)" }}>
+                  <summary style={{ cursor: "pointer" }}>{msg.steps.length} steps · {msg.meta}</summary>
+                  {msg.steps.map(s => (
+                    <div key={s.n} style={{ marginTop: 4, color: s.status === "error" || s.kind === "tool_rejected" || s.kind === "limit" ? "var(--amber)" : "var(--text2)" }}>
+                      {s.n}. {s.summary}{s.args ? ` ${JSON.stringify(s.args)}` : ""}{s.ms != null ? ` · ${s.ms}ms` : ""}{s.resultChars != null ? ` · ${s.resultChars} chars` : ""}
+                    </div>
+                  ))}
+                </details>
+              )}
             </div>
           </div>
         ))}
@@ -455,19 +434,147 @@ Answer questions about this system concisely and technically. If asked about thi
   );
 }
 
+function LoginScreen({ onLoggedIn }) {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    if (busy || !username || !password) return;
+    setBusy(true);
+    setError(null);
+    try {
+      // 1. Log in to NexaRank directly. The password never reaches the Ops Agent.
+      let res;
+      try {
+        res = await fetch(`${NEXARANK_BASE}/api/v1/auth/login`, {
+          method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }),
+        });
+      } catch {
+        throw new Error("NexaRank is unreachable. New logins need NexaRank; an existing session keeps working.");
+      }
+      const data = await res.json().catch(() => ({}));
+      if (res.status >= 500 || (!res.ok && !data.error)) throw new Error("NexaRank is unavailable. New logins need NexaRank; an existing session keeps working.");
+      if (!res.ok || !data.token) throw new Error(data.error || "login failed");
+      // 2. The console only needs NexaRank's short-lived access token once, so
+      //    revoke the 7-day NexaRank refresh session the login just created.
+      fetch(`${NEXARANK_BASE}/api/v1/auth/logout`, { method: "POST", credentials: "same-origin" }).catch(() => undefined);
+      // 3. Exchange it for the agent's own 8-hour session cookie.
+      const s = await fetch(`${AGENT_BASE}/auth/session`, {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: data.token }),
+      });
+      const sd = await s.json().catch(() => ({}));
+      if (!s.ok) throw new Error(sd.error || `could not start a session (${s.status})`);
+      onLoggedIn({ user: sd.user, expiresAt: sd.expiresAt });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPassword("");
+      setBusy(false);
+    }
+  };
+
+  const field = {
+    width: "100%", background: "var(--bg)", border: "1px solid var(--border2)", borderRadius: 3,
+    padding: "9px 12px", color: "var(--text)", fontSize: 13, fontFamily: "'IBM Plex Mono', monospace", marginTop: 4,
+  };
+  return (
+    <>
+      <style>{STYLES}</style>
+      <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--bg)" }}>
+        <form onSubmit={submit} style={{
+          width: 360, background: "var(--bg2)", border: "1px solid var(--border)", borderTop: "2px solid var(--amber2)",
+          borderRadius: 4, padding: "28px 28px 24px",
+        }}>
+          <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text)" }}>Platform Ops</div>
+          <div style={{ fontSize: 10, color: "var(--text3)", letterSpacing: 1.5, textTransform: "uppercase", marginTop: 4, marginBottom: 22 }}>
+            SearchX + NexaRank · sign in
+          </div>
+          <label style={{ fontSize: 11, color: "var(--text2)" }}>NexaRank username
+            <input name="username" autoComplete="username" value={username} onChange={e => setUsername(e.target.value)} style={field} autoFocus />
+          </label>
+          <div style={{ height: 14 }} />
+          <label style={{ fontSize: 11, color: "var(--text2)" }}>Password
+            <input name="password" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} style={field} />
+          </label>
+          {error && <div style={{ marginTop: 14, fontSize: 11, color: "var(--red)", lineHeight: 1.5 }}>⚠ {error}</div>}
+          <button type="submit" disabled={busy || !username || !password} style={{
+            marginTop: 20, width: "100%", padding: "10px 0", border: "none", borderRadius: 3,
+            background: busy || !username || !password ? "var(--bg3)" : "var(--amber2)",
+            color: busy || !username || !password ? "var(--text3)" : "var(--bg)",
+            fontSize: 12, fontWeight: 700, cursor: busy ? "wait" : "pointer", fontFamily: "'IBM Plex Mono', monospace",
+          }}>{busy ? "Signing in…" : "Sign in"}</button>
+          <div style={{ marginTop: 16, fontSize: 10, color: "var(--text3)", lineHeight: 1.6 }}>
+            Requires a NexaRank account with the SUPER_ADMIN role. You stay signed in for 8 hours,
+            and the console keeps working if NexaRank goes down.
+          </div>
+        </form>
+      </div>
+    </>
+  );
+}
+
 export default function App() {
+  // undefined = still checking, null = logged out, { user, expiresAt } = logged in
+  const [session, setSession] = useState(undefined);
+  useEffect(() => {
+    fetch(`${AGENT_BASE}/auth/me`, { credentials: "same-origin" })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => setSession(d ? { user: d.user, expiresAt: d.expiresAt } : null))
+      .catch(() => setSession(null));
+  }, []);
+  // End the session in the UI when it expires.
+  useEffect(() => {
+    if (!session?.expiresAt) return;
+    const ms = Date.parse(session.expiresAt) - Date.now();
+    const t = setTimeout(() => setSession(null), Math.max(0, ms));
+    return () => clearTimeout(t);
+  }, [session]);
+
+  const loggedOut = useCallback(() => setSession(null), []);
+  if (session === undefined) return <style>{STYLES}</style>;
+  if (session === null) return <LoginScreen onLoggedIn={setSession} />;
+  return <Console session={session} onLoggedOut={loggedOut} />;
+}
+
+function Console({ session, onLoggedOut }) {
   const [summary, setSummary] = useState(null);
   const [trend, setTrend] = useState([]);
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState(null);
   const [error, setError] = useState(null);
+  const [product, setProduct] = useState(() =>
+    PRODUCTS.some(p => p.id === localStorage.getItem("opsProduct")) ? localStorage.getItem("opsProduct") : "searchx");
+  const productInfo = PRODUCTS.find(p => p.id === product) || PRODUCTS[0];
+  const latestRequest = useRef(0);
+
+  const switchProduct = (id) => {
+    if (id === product) return;
+    localStorage.setItem("opsProduct", id);
+    setSummary(null);
+    setTrend([]);
+    setLoading(true);
+    setProduct(id);
+  };
 
   const fetchMetrics = useCallback(async () => {
+    const requestId = ++latestRequest.current;
     try {
+      const get = async (path) => {
+        const r = await fetch(`${MCP_BASE}${path}`, { credentials: "same-origin" });
+        if (r.status === 401) { onLoggedOut(); throw new Error("session ended"); }
+        return r.json();
+      };
       const [summaryRes, trendRes] = await Promise.all([
-        fetch(`${MCP_BASE}/tools/summary`).then(r => r.json()),
-        fetch(`${MCP_BASE}/tools/throughput_trend`).then(r => r.json()),
+        get(`/tools/summary?product=${product}`),
+        get(`/tools/throughput_trend?product=${product}`),
       ]);
+      // Ignore a slow response for the product we just switched away from.
+      if (requestId !== latestRequest.current) return;
       setSummary(summaryRes);
       setTrend(trendRes.points || []);
       setLastUpdated(new Date());
@@ -475,9 +582,9 @@ export default function App() {
     } catch (e) {
       setError("Cannot reach prometheus-mcp server");
     } finally {
-      setLoading(false);
+      if (requestId === latestRequest.current) setLoading(false);
     }
-  }, []);
+  }, [product, onLoggedOut]);
 
   useEffect(() => {
     fetchMetrics();
@@ -511,17 +618,31 @@ export default function App() {
             }}>∆</div>
             <div>
               <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text)", letterSpacing: 0.5 }}>
-                SearchX Observability
+                Platform Ops
               </div>
               <div style={{ fontSize: 9, color: "var(--text3)", letterSpacing: 1.5, textTransform: "uppercase" }}>
-                AI Operations Console
+                AI Operations Console · SearchX + NexaRank
               </div>
             </div>
           </div>
 
           <div style={{ width: 1, height: 28, background: "var(--border)" }} />
 
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {/* Product switch */}
+          <div role="tablist" aria-label="Product" style={{ display: "flex", border: "1px solid var(--border2)", borderRadius: 4, overflow: "hidden" }}>
+            {PRODUCTS.map(p => (
+              <button key={p.id} role="tab" aria-selected={p.id === product} onClick={() => switchProduct(p.id)} style={{
+                background: p.id === product ? "var(--amber2)" : "var(--bg)",
+                color: p.id === product ? "var(--bg)" : "var(--text2)",
+                border: "none", padding: "6px 14px", cursor: "pointer", fontSize: 11, fontWeight: 600,
+                fontFamily: "'IBM Plex Mono', monospace", letterSpacing: 0.5,
+              }}>{p.name}</button>
+            ))}
+          </div>
+
+          <div style={{ width: 1, height: 28, background: "var(--border)" }} />
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }} title={`${productInfo.name} overall status`}>
             <StatusDot status={overallStatus} />
             <span style={{ fontSize: 11, color: statusColor, fontWeight: 600, letterSpacing: 1, textTransform: "uppercase" }}>
               {overallStatus}
@@ -535,6 +656,19 @@ export default function App() {
               Updated {lastUpdated.toLocaleTimeString()} · auto-refresh 30s
             </div>
           )}
+          <div style={{ fontSize: 10, color: "var(--text2)" }} title="Ops session (independent of NexaRank once started)">
+            {session.user}{session.expiresAt ? ` · session until ${new Date(session.expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
+          </div>
+          <button
+            onClick={async () => {
+              await fetch(`${AGENT_BASE}/auth/logout`, { method: "POST", credentials: "same-origin" }).catch(() => undefined);
+              onLoggedOut();
+            }}
+            style={{
+              background: "var(--bg)", border: "1px solid var(--border2)", borderRadius: 3, padding: "5px 12px",
+              cursor: "pointer", color: "var(--text2)", fontSize: 11, fontFamily: "'IBM Plex Mono', monospace",
+            }}
+          >Log out</button>
           <button
             onClick={fetchMetrics}
             style={{
@@ -564,9 +698,9 @@ export default function App() {
           textTransform: "uppercase", marginBottom: 20,
           display: "flex", alignItems: "center", gap: 12,
         }}>
-          <span>SearchX · search-api · Kind/k8s</span>
+          <span>{productInfo.name} · {productInfo.job} · Kind/k8s</span>
           <div style={{ flex: 1, height: 1, background: "var(--border)" }} />
-          <span>Prometheus · {OLLAMA_MODEL}</span>
+          <span>Prometheus · Ops Agent (MCP)</span>
         </div>
 
         <div style={{ display: "grid", gridTemplateColumns: "1fr 380px", gap: 24, alignItems: "start" }}>
@@ -587,7 +721,7 @@ export default function App() {
               <>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 16 }}>
                   <MetricCard
-                    title="Search Rate"
+                    title={summary?.search_rate?.label || "Request Rate"}
                     value={summary?.search_rate?.value}
                     unit="req/min"
                     status={summary?.search_rate?.value > 0 ? "healthy" : "unknown"}
@@ -595,7 +729,7 @@ export default function App() {
                     delay={0}
                   />
                   <MetricCard
-                    title="Avg Latency"
+                    title={summary?.latency?.label ? `Avg ${summary.latency.label}` : "Avg Latency"}
                     value={summary?.latency?.avg_ms}
                     unit="ms"
                     status={summary?.latency?.status}
@@ -644,7 +778,7 @@ export default function App() {
                   {[
                     { label: "pods up", value: `${summary?.pod_health?.up}/${summary?.pod_health?.total}` },
                     { label: "max latency", value: summary?.latency?.max_ms ? `${summary.latency.max_ms}ms` : "N/A" },
-                    { label: "errors/min", value: summary?.error_rate?.value !== undefined ? `${((summary.error_rate.value / 100) * (summary.search_rate?.value || 0)).toFixed(2)}` : "N/A" },
+                    { label: "service", value: productInfo.job },
                     { label: "trend pts", value: trend.length },
                   ].map(item => (
                     <div key={item.label} style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
@@ -659,7 +793,7 @@ export default function App() {
 
           {/* Right: chat */}
           <div style={{ height: "calc(100vh - 140px)", position: "sticky", top: 76 }}>
-            <ChatPanel summary={summary} trendPoints={trend} />
+            <ChatPanel summary={summary} trendPoints={trend} product={product} onLoggedOut={onLoggedOut} />
           </div>
         </div>
       </div>
